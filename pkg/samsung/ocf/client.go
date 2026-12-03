@@ -212,13 +212,24 @@ func alive(conn *coapclient.Conn) bool {
 }
 
 // dead reports whether err from a request means the session itself is finished,
-// as opposed to one request going wrong. A request that merely ran out of its
-// caller's time keeps a session that is still up.
+// as opposed to one request going wrong.
+//
+// A request that ran into its deadline counts as finished. The appliance forgets
+// its DTLS session on a reboot or a Wi-Fi rejoin, and afterwards drops every
+// record of that session without a reply: nothing closes the session on this
+// side, so each request on it times out until a new session is dialed. A
+// timeout on a session that is still up costs one handshake on the next call.
+// Requests running concurrently on the same session fail with it; the poll
+// cycle repeats them. A cancelled context is the caller giving up and keeps the
+// session.
 func dead(conn *coapclient.Conn, err error) bool {
 	if err == nil {
 		return false
 	}
 	if !alive(conn) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {

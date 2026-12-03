@@ -35,6 +35,7 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -548,4 +549,144 @@ func TestGetRedialsAfterSessionDiedWhileIdle(t *testing.T) {
 	if !reflect.DeepEqual(got, representation) {
 		t.Fatalf("Get mismatch:\n got  %#v\n want %#v", got, representation)
 	}
+}
+
+// TestGetRedialsAfterPeerLostSession is the regression test for an appliance
+// that forgets the DTLS session while the connector keeps it: after a reboot or
+// a Wi-Fi rejoin the appliance answers ping and accepts new handshakes, but
+// silently drops every record of the old session. Nothing closes the session on
+// the client side, so each request on it runs into its deadline. The client must
+// treat that as a dead session and dial a new one, instead of polling the dead
+// session until the process is restarted.
+func TestGetRedialsAfterPeerLostSession(t *testing.T) {
+	representation := map[string]any{"x.com.samsung.da.rapidFridge": "Off"}
+
+	handler := func(w mux.ResponseWriter, r *mux.Message) {
+		payload, err := cbor.Marshal(representation)
+		if err != nil {
+			t.Errorf("server: marshal representation: %v", err)
+			_ = w.SetResponse(codes.InternalServerError, message.TextPlain, nil)
+			return
+		}
+		if err := w.SetResponse(codes.Content, ocfContentFormat, bytes.NewReader(payload)); err != nil {
+			t.Errorf("server: set response: %v", err)
+		}
+	}
+
+	_, before := startLoopbackServer(t, handler)
+	relay := startUDPRelay(t, before)
+
+	client, err := New("127.0.0.1", relay.port(), t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := client.Get(ctx, testResourcePath); err != nil {
+		t.Fatalf("Get (first): %v", err)
+	}
+
+	// The appliance restarts on the same address: a server without any session
+	// state now receives the client's records and drops them without a reply.
+	_, after := startLoopbackServer(t, handler)
+	relay.switchTo(t, after)
+
+	ctxLost, cancelLost := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelLost()
+	if _, err := client.Get(ctxLost, testResourcePath); err == nil {
+		t.Fatal("Get on the lost session returned no error")
+	}
+
+	got, err := client.Get(ctx, testResourcePath)
+	if err != nil {
+		t.Fatalf("Get after the peer lost the session: %v", err)
+	}
+	if !reflect.DeepEqual(got, representation) {
+		t.Fatalf("Get mismatch:\n got  %#v\n want %#v", got, representation)
+	}
+}
+
+// udpRelay forwards UDP datagrams between one client and a backend that can be
+// replaced mid-test. Datagrams from a replaced backend are discarded, so the
+// client never learns that the peer behind the relay changed.
+type udpRelay struct {
+	ln *net.UDPConn
+
+	mu     sync.Mutex
+	client *net.UDPAddr
+	up     *net.UDPConn
+}
+
+func startUDPRelay(t *testing.T, backendPort int) *udpRelay {
+	t.Helper()
+	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatalf("relay: listen: %v", err)
+	}
+	r := &udpRelay{ln: ln}
+	r.switchTo(t, backendPort)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 64*1024)
+		for {
+			n, from, err := ln.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			r.client = from
+			up := r.up
+			r.mu.Unlock()
+			_, _ = up.Write(buf[:n])
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+		r.mu.Lock()
+		_ = r.up.Close()
+		r.mu.Unlock()
+	})
+	return r
+}
+
+func (r *udpRelay) port() int {
+	return r.ln.LocalAddr().(*net.UDPAddr).Port
+}
+
+// switchTo sends all further client datagrams to the backend on backendPort,
+// from a new source port, as a new peer would see them.
+func (r *udpRelay) switchTo(t *testing.T, backendPort int) {
+	t.Helper()
+	up, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: backendPort})
+	if err != nil {
+		t.Fatalf("relay: dial backend: %v", err)
+	}
+	r.mu.Lock()
+	old := r.up
+	r.up = up
+	r.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+
+	go func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := up.Read(buf)
+			if err != nil {
+				return
+			}
+			r.mu.Lock()
+			current, client := r.up == up, r.client
+			r.mu.Unlock()
+			if current && client != nil {
+				_, _ = r.ln.WriteToUDP(buf[:n], client)
+			}
+		}
+	}()
 }
