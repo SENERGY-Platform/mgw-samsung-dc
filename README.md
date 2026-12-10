@@ -50,12 +50,17 @@ Configuration
 | `POLL_INTERVAL_ENERGY` | Poll Interval Energy | `POLL_INTERVAL` | Interval of the `energy` service |
 | `POLL_INTERVAL_REFRIGERATION` | Poll Interval Rapid Cooling | `POLL_INTERVAL` | Interval of the `refrigeration` service; the module sets `300s` |
 | `POLL_INTERVAL_ICEMAKER` | Poll Interval Ice Maker | `POLL_INTERVAL` | Interval of the `icemaker` service |
+| `DOORS_REPORT_CHANGES` | - | `false` | Doors change reporting: poll `doors` quickly and send an event only on a change and as a heartbeat; `POLL_INTERVAL_DOORS` is ignored while it is on |
+| `DOORS_CHANGE_POLL_INTERVAL` | - | `2s` | How often the doors are read in change reporting mode; a positive Go duration |
+| `DOORS_HEARTBEAT_INTERVAL` | - | `300s` | Longest time without a `doors` event in change reporting mode; a positive Go duration, not shorter than `DOORS_CHANGE_POLL_INTERVAL` |
 | `MGW_MQTT_BROKER` | | `tcp://localhost:1883` | mgw broker; the module dependency sets it to the broker module |
 | `MGW_MQTT_USER`, `MGW_MQTT_PW` | MGW MQTT User / Password | empty | Broker credentials, if the broker requires them |
 | `DEBUG` | Debug | `false` | Debug log level |
 | `OCF_CLIENT_UUID` | | `ab0b0ac4-…b2f9` | UUID the client certificate presents; the appliance authorizes by this string, not by the key |
 
 The read services differ in how fast a stale value matters: a door that was opened a minute ago is no longer news, while the rapid-cooling flags change almost only in response to a command. The module definition therefore polls `doors` every 10 seconds and `refrigeration` every 300 seconds, and leaves the other two at `POLL_INTERVAL`. Raising the door rate raises the request rate on the appliance by the same factor; whether the appliance tolerates that over long periods has not been measured.
+
+Door change reporting (`DOORS_REPORT_CHANGES=true`) is for doors that are opened for less than the `doors` interval: at a 10 second interval such an opening is missed. The connector then reads the doors itself every `DOORS_CHANGE_POLL_INTERVAL` and sends an event only when the reading differs from the last one sent, and in any case every `DOORS_HEARTBEAT_INTERVAL`. Only an opening shorter than the poll interval can still be missed. The request rate on the appliance rises by the factor of the old door interval to the new poll interval (10 seconds to 2 seconds: five times as often); that load has not been measured over long periods. While an appliance is offline nothing is read and nothing is sent for the doors; the first reading after it returns is sent at once, provided the appliance stayed offline for longer than one poll interval (with the 2 second default always the case, because going offline takes several failed reads). A failed door read sends no error event, it only counts towards the offline detection. Both intervals are checked at startup even while the mode is off.
 
 The offline probe runs at the fastest configured interval, but never more often than every 30 seconds. It only runs while the device is announced offline, where every attempt is a full DTLS handshake into a timeout.
 

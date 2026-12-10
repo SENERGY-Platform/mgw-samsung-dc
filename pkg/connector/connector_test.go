@@ -18,6 +18,7 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -126,6 +127,19 @@ func (f *fakeOCF) getCount(path string) int {
 	return f.gets[path]
 }
 
+// setDoorState makes the fridge door report state (samsung.StateOpen or
+// samsung.StateClose).
+func (f *fakeOCF) setDoorState(state string) {
+	f.mux.Lock()
+	defer f.mux.Unlock()
+	f.representations[samsung.ResDoors] = map[string]any{samsung.KeyItems: []any{
+		map[string]any{
+			samsung.KeyDescription: samsung.CompartmentFridge,
+			samsung.KeyOpenState:   state,
+		},
+	}}
+}
+
 func (f *fakeOCF) sentPosts() []post {
 	f.mux.Lock()
 	defer f.mux.Unlock()
@@ -145,6 +159,46 @@ type fakeMgw struct {
 	// never acknowledges. blocked counts the calls waiting on it.
 	hold    chan struct{}
 	blocked int
+
+	// events is every event sent through MarshalAndSendEvent; eventErr is
+	// returned by the next eventFailCount calls, which are not recorded.
+	events         []sentEvent
+	eventErr       error
+	eventFailCount int
+	eventAttempts  int
+}
+
+type sentEvent struct {
+	deviceId, serviceId string
+	payload             []byte
+}
+
+func (f *fakeMgw) MarshalAndSendEvent(deviceId string, serviceId string, value interface{}) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	f.mux.Lock()
+	defer f.mux.Unlock()
+	f.eventAttempts++
+	if f.eventFailCount > 0 {
+		f.eventFailCount--
+		return f.eventErr
+	}
+	f.events = append(f.events, sentEvent{deviceId, serviceId, payload})
+	return nil
+}
+
+func (f *fakeMgw) sentEvents() []sentEvent {
+	f.mux.Lock()
+	defer f.mux.Unlock()
+	return append([]sentEvent(nil), f.events...)
+}
+
+func (f *fakeMgw) attempts() int {
+	f.mux.Lock()
+	defer f.mux.Unlock()
+	return f.eventAttempts
 }
 
 // blockedAnnounces is the number of device updates waiting on hold.
@@ -950,5 +1004,199 @@ func TestCommandResourcesCoverSetServices(t *testing.T) {
 		if !polled {
 			t.Errorf("resource %s is kept for a command but never read by a polled service", path)
 		}
+	}
+}
+
+func TestReadSchedules(t *testing.T) {
+	intervals := map[string]time.Duration{}
+	for _, svc := range samsung.ReadServices {
+		intervals[svc] = time.Minute
+	}
+	intervals[samsung.SvcDoors] = 10 * time.Second
+
+	off := readSchedules(intervals, DoorWatch{})
+	for _, svc := range samsung.ReadServices {
+		if off[svc] == nil {
+			t.Fatalf("%s: schedule is nil with change reporting off", svc)
+		}
+	}
+	if *off[samsung.SvcDoors] != 10*time.Second {
+		t.Errorf("doors schedule = %s, want 10s", *off[samsung.SvcDoors])
+	}
+	// a disabled DoorWatch with values set still changes nothing
+	if got := readSchedules(intervals, DoorWatch{Poll: time.Second, Heartbeat: time.Minute}); *got[samsung.SvcDoors] != 10*time.Second {
+		t.Errorf("doors schedule = %s with the mode off, want 10s", *got[samsung.SvcDoors])
+	}
+
+	on := readSchedules(intervals, DoorWatch{Enabled: true, Poll: 2 * time.Second, Heartbeat: time.Minute})
+	if on[samsung.SvcDoors] != nil {
+		t.Errorf("doors schedule = %s with change reporting on, want nil", *on[samsung.SvcDoors])
+	}
+	for _, svc := range samsung.ReadServices {
+		if svc != samsung.SvcDoors && (on[svc] == nil || *on[svc] != time.Minute) {
+			t.Errorf("%s: schedule changed by the doors mode", svc)
+		}
+	}
+}
+
+func TestProbeIntervalsForDoorWatch(t *testing.T) {
+	intervals := map[string]time.Duration{
+		samsung.SvcDoors:        10 * time.Second,
+		samsung.SvcTemperatures: 2 * time.Minute,
+	}
+	if got := probeIntervalFor(probeIntervalsFor(intervals, DoorWatch{})); got != minProbeInterval {
+		t.Errorf("off: probe interval = %s, want %s", got, minProbeInterval)
+	}
+	// the doors interval is ignored, the poll interval counts: 45s is above the floor
+	on := DoorWatch{Enabled: true, Poll: 45 * time.Second, Heartbeat: time.Hour}
+	if got := probeIntervalFor(probeIntervalsFor(intervals, on)); got != 45*time.Second {
+		t.Errorf("on: probe interval = %s, want 45s", got)
+	}
+	// ... and a poll interval below the floor is floored
+	on.Poll = 2 * time.Second
+	if got := probeIntervalFor(probeIntervalsFor(intervals, on)); got != minProbeInterval {
+		t.Errorf("on, fast poll: probe interval = %s, want %s", got, minProbeInterval)
+	}
+	if intervals[samsung.SvcDoors] != 10*time.Second {
+		t.Error("probeIntervalsFor modified the configured intervals")
+	}
+}
+
+// watchedConnector starts a connector whose appliance watches the doors with the
+// given intervals and waits until it is announced.
+func watchedConnector(t *testing.T, ocf samsung.OCFClient, heartbeat time.Duration) (*fakeMgw, Device) {
+	t.Helper()
+	c := testConnector(ocf)
+	c.doors = DoorWatch{Enabled: true, Poll: time.Millisecond, Heartbeat: heartbeat}
+	m := &fakeMgw{}
+	c.Start(t.Context(), m)
+	waitFor(t, func() bool { _, ok := m.last(); return ok }, "no device announced")
+	device, _ := m.last()
+	return m, device
+}
+
+// waitForDoorReads waits until the watch loop has read the doors n more times,
+// which is how the tests let "nothing is sent" run through several polls
+// without a fixed sleep.
+func waitForDoorReads(t *testing.T, ocf *fakeOCF, n int) {
+	t.Helper()
+	target := ocf.getCount(samsung.ResDoors) + n
+	waitFor(t, func() bool { return ocf.getCount(samsung.ResDoors) >= target }, "doors were not read %d more times", n)
+}
+
+func TestWatchDoorsSendsFirstValueOnly(t *testing.T) {
+	ocf := newFakeOCF()
+	m, dev := watchedConnector(t, ocf, time.Hour)
+	waitFor(t, func() bool { return len(m.sentEvents()) >= 1 }, "no doors event sent")
+	waitForDoorReads(t, ocf, 20)
+
+	events := m.sentEvents()
+	if len(events) != 1 {
+		t.Fatalf("an unchanged reading must not be sent again before the heartbeat, got %d events", len(events))
+	}
+	if events[0].deviceId != dev.Id || events[0].serviceId != samsung.SvcDoors {
+		t.Errorf("event = %s/%s, want %s/%s", events[0].deviceId, events[0].serviceId, dev.Id, samsung.SvcDoors)
+	}
+	want, _ := json.Marshal(mapDoors(ocf.representations[samsung.ResDoors]))
+	if string(events[0].payload) != string(want) {
+		t.Errorf("payload = %s, want %s", events[0].payload, want)
+	}
+}
+
+func TestWatchDoorsSendsOnChange(t *testing.T) {
+	ocf := newFakeOCF()
+	m, _ := watchedConnector(t, ocf, time.Hour)
+	waitFor(t, func() bool { return len(m.sentEvents()) >= 1 }, "no doors event sent")
+
+	ocf.setDoorState(samsung.StateClose)
+	waitFor(t, func() bool { return len(m.sentEvents()) >= 2 }, "a changed reading was not sent")
+	waitForDoorReads(t, ocf, 20)
+	events := m.sentEvents()
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want 2", len(events))
+	}
+	if string(events[0].payload) == string(events[1].payload) {
+		t.Errorf("the second event repeats the first: %s", events[0].payload)
+	}
+}
+
+func TestWatchDoorsHeartbeat(t *testing.T) {
+	ocf := newFakeOCF()
+	m, _ := watchedConnector(t, ocf, 20*time.Millisecond)
+	waitFor(t, func() bool { return len(m.sentEvents()) >= 3 }, "no heartbeat events without a change")
+	events := m.sentEvents()
+	for _, e := range events[1:] {
+		if string(e.payload) != string(events[0].payload) {
+			t.Errorf("heartbeat payload %s differs from %s although nothing changed", e.payload, events[0].payload)
+		}
+	}
+}
+
+func TestWatchDoorsOffline(t *testing.T) {
+	ocf := newFakeOCF()
+	m, _ := watchedConnector(t, ocf, time.Hour)
+	waitFor(t, func() bool { return len(m.sentEvents()) >= 1 }, "no doors event sent")
+
+	// The watch's own failed reads take the device offline.
+	ocf.setDown(true)
+	waitFor(t, func() bool { return reflect.DeepEqual(m.states(), []string{"online", "offline"}) },
+		"device must go offline, got %v", m.states)
+
+	// Offline, nothing is read through the doors path and nothing is sent. The
+	// probe reads /oic/d, so the doors count must stand still; the probe running
+	// is what lets the check span several watch ticks.
+	// The offline event is recorded before the appliance stores its new state,
+	// so one watch tick may still read the doors in between: take the snapshot
+	// only after the first probe, which runs once the state is stored.
+	probes := ocf.getCount(ocfDeviceResource)
+	waitFor(t, func() bool { return ocf.getCount(ocfDeviceResource) > probes }, "probe did not start")
+	before, sent := ocf.getCount(samsung.ResDoors), len(m.sentEvents())
+	probes = ocf.getCount(ocfDeviceResource)
+	waitFor(t, func() bool { return ocf.getCount(ocfDeviceResource) >= probes+10 }, "probe did not run")
+	if got := ocf.getCount(samsung.ResDoors); got != before {
+		t.Errorf("doors were read %d times while offline", got-before)
+	}
+	if got := len(m.sentEvents()); got != sent {
+		t.Errorf("%d events sent while offline", got-sent)
+	}
+
+	// Back online, the same reading goes out at once although the heartbeat is
+	// an hour away.
+	ocf.setDown(false)
+	waitFor(t, func() bool { return len(m.sentEvents()) > sent }, "no event after the appliance returned")
+	events := m.sentEvents()
+	if string(events[len(events)-1].payload) != string(events[0].payload) {
+		t.Errorf("unexpected payload after return: %s", events[len(events)-1].payload)
+	}
+}
+
+func TestWatchDoorsRetriesAfterSendError(t *testing.T) {
+	ocf := newFakeOCF()
+	c := testConnector(ocf)
+	c.doors = DoorWatch{Enabled: true, Poll: time.Millisecond, Heartbeat: time.Hour}
+	m := &fakeMgw{eventErr: errors.New("mqtt client not connected"), eventFailCount: 3}
+	c.Start(t.Context(), m)
+
+	waitFor(t, func() bool { return len(m.sentEvents()) >= 1 }, "the event was not retried after a send error")
+	if got := m.attempts(); got != 4 {
+		t.Errorf("attempts = %d, want 3 failed + 1 successful", got)
+	}
+	waitForDoorReads(t, ocf, 20)
+	if got := len(m.sentEvents()); got != 1 {
+		t.Errorf("got %d events, want 1: a sent reading must not be repeated", got)
+	}
+}
+
+func TestDoorWatchOffSendsNoEvents(t *testing.T) {
+	ocf := newFakeOCF()
+	_, m, _ := startedConnector(t, ocf)
+	time.Sleep(20 * time.Millisecond)
+	if got := len(m.sentEvents()); got != 0 {
+		t.Errorf("%d events sent by the connector itself with change reporting off, want 0", got)
+	}
+	// The fake client never polls, so any doors read here comes from a watch
+	// loop that must not exist with the switch off.
+	if got := ocf.getCount(samsung.ResDoors); got != 0 {
+		t.Errorf("doors read %d times by the connector itself with change reporting off, want 0", got)
 	}
 }

@@ -17,7 +17,9 @@
 package connector
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -39,6 +41,7 @@ type appliance struct {
 	deviceTypeId    string
 	probeInterval   time.Duration
 	idRetryInterval time.Duration
+	doors           DoorWatch
 
 	mux    sync.Mutex
 	client mgwClient
@@ -91,6 +94,9 @@ func (a *appliance) run(ctx context.Context, client mgwClient, bind func(string,
 	a.logger.Info("announced device",
 		"device_id", id, "name", name, "host", a.host, "device_type_id", a.deviceTypeId)
 	go a.probeWhileOffline(ctx)
+	if a.doors.Enabled {
+		go a.watchDoors(ctx)
+	}
 }
 
 // announceInitial sends the first device update and retries it until it is out
@@ -274,6 +280,81 @@ func (a *appliance) announceState(client mgwClient, device Device, failures int)
 	a.logger.Info("device state changed",
 		"device_id", device.Id, "state", string(device.GetInfo().State),
 		"host", a.host, "failed_reads", failures)
+}
+
+// watchDoors polls the doors every doors.Poll and sends an event when the
+// reading differs from the last one sent, or when doors.Heartbeat has passed
+// since the last event. It replaces the library's interval polling of the doors
+// service, which sends an event on every tick and so cannot poll fast without
+// flooding the broker.
+//
+// The read goes through a.read, so it counts for the reachability tracking as
+// every other read does. A failed read is logged at debug level only and sends
+// no error event: at this rate that would be a flood, and an appliance that
+// stays unreachable is announced offline by the failure count anyway.
+//
+// The loop state (last sent bytes and time) belongs to this goroutine alone.
+// The ticker drops ticks while a tick is still running, and a read lasts at
+// most ocfTimeout, so the loop never overtakes itself. Parallel reads from the
+// library's other services are not serialised here: the OCF client multiplexes
+// requests on its session.
+func (a *appliance) watchDoors(ctx context.Context) {
+	ticker := time.NewTicker(a.doors.Poll)
+	defer ticker.Stop()
+
+	var last []byte // nil: nothing sent yet, the next reading goes out at once
+	var sentAt time.Time
+	// sendFailing marks a run of failed sends. Only its first failure is a
+	// warning: with the broker gone every poll fails again, and a warning per
+	// poll would flood the log the same way an error per failed read would.
+	var sendFailing bool
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if !a.online() {
+			// The first reading after the appliance returns must go out at
+			// once, whatever was sent before it dropped out.
+			last = nil
+			continue
+		}
+		value, err := a.read(samsung.ResDoors, mapDoors)
+		if err != nil {
+			a.logger.Debug("doors read failed",
+				"resource", samsung.ResDoors, "host", a.host, "error", err)
+			continue
+		}
+		payload, err := json.Marshal(value)
+		if err != nil {
+			a.logger.Warn("could not marshal doors reading", "host", a.host, "error", err)
+			continue
+		}
+		if last != nil && bytes.Equal(payload, last) && time.Since(sentAt) < a.doors.Heartbeat {
+			continue
+		}
+		// Like announceState: read the client and id under the lock, send
+		// without it. The send goes over MQTT and must not stall other reads.
+		a.mux.Lock()
+		client, device := a.client, a.device
+		a.mux.Unlock()
+		if client == nil || device == nil {
+			continue
+		}
+		if err := client.MarshalAndSendEvent(device.Id, samsung.SvcDoors, value); err != nil {
+			log := a.logger.Debug
+			if !sendFailing {
+				log = a.logger.Warn
+			}
+			log("could not send doors event, retrying on the next poll",
+				"device_id", device.Id, "host", a.host, "error", err)
+			sendFailing = true
+			continue
+		}
+		sendFailing = false
+		last, sentAt = payload, time.Now()
+	}
 }
 
 // probeWhileOffline brings a device that was reported offline back online. The

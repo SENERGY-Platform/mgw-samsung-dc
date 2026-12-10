@@ -355,3 +355,90 @@ func TestLoadRejectsNonPositiveServicePollInterval(t *testing.T) {
 		t.Fatal("expected an error for a non-positive POLL_INTERVAL_ENERGY")
 	}
 }
+
+func doorsEnv(extra map[string]string) func(string) string {
+	m := map[string]string{"CONNECTOR_ID": "mgw-samsung-dc", "OCF_HOST": "192.168.0.5"}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return env(m)
+}
+
+func TestLoadDoorsChangeReportingDefaults(t *testing.T) {
+	cfg, err := load(doorsEnv(nil))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.DoorsReportChanges {
+		t.Error("DoorsReportChanges = true, want false")
+	}
+	if cfg.DoorsChangePollInterval != 2*time.Second {
+		t.Errorf("DoorsChangePollInterval = %s, want 2s", cfg.DoorsChangePollInterval)
+	}
+	if cfg.DoorsHeartbeatInterval != 300*time.Second {
+		t.Errorf("DoorsHeartbeatInterval = %s, want 300s", cfg.DoorsHeartbeatInterval)
+	}
+}
+
+func TestLoadDoorsChangeReportingValues(t *testing.T) {
+	cfg, err := load(doorsEnv(map[string]string{
+		"DOORS_REPORT_CHANGES":       "true",
+		"DOORS_CHANGE_POLL_INTERVAL": "500ms",
+		"DOORS_HEARTBEAT_INTERVAL":   "1m",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.DoorsReportChanges {
+		t.Error("DoorsReportChanges = false, want true")
+	}
+	if cfg.DoorsChangePollInterval != 500*time.Millisecond {
+		t.Errorf("DoorsChangePollInterval = %s, want 500ms", cfg.DoorsChangePollInterval)
+	}
+	if cfg.DoorsHeartbeatInterval != time.Minute {
+		t.Errorf("DoorsHeartbeatInterval = %s, want 1m", cfg.DoorsHeartbeatInterval)
+	}
+	// equal intervals are allowed
+	if _, err := load(doorsEnv(map[string]string{
+		"DOORS_CHANGE_POLL_INTERVAL": "5s",
+		"DOORS_HEARTBEAT_INTERVAL":   "5s",
+	})); err != nil {
+		t.Errorf("heartbeat equal to poll interval must be accepted: %v", err)
+	}
+}
+
+func TestLoadDoorsChangeReportingRejectsInvalid(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"bool", map[string]string{"DOORS_REPORT_CHANGES": "maybe"}, "DOORS_REPORT_CHANGES"},
+		{"poll not a duration", map[string]string{"DOORS_CHANGE_POLL_INTERVAL": "fast"}, "DOORS_CHANGE_POLL_INTERVAL"},
+		{"poll zero", map[string]string{"DOORS_CHANGE_POLL_INTERVAL": "0s"}, "DOORS_CHANGE_POLL_INTERVAL"},
+		{"poll negative", map[string]string{"DOORS_CHANGE_POLL_INTERVAL": "-2s"}, "DOORS_CHANGE_POLL_INTERVAL"},
+		{"heartbeat not a duration", map[string]string{"DOORS_HEARTBEAT_INTERVAL": "often"}, "DOORS_HEARTBEAT_INTERVAL"},
+		{"heartbeat zero", map[string]string{"DOORS_HEARTBEAT_INTERVAL": "0"}, "DOORS_HEARTBEAT_INTERVAL"},
+		{"heartbeat negative", map[string]string{"DOORS_HEARTBEAT_INTERVAL": "-1m"}, "DOORS_HEARTBEAT_INTERVAL"},
+		{"heartbeat below poll", map[string]string{
+			"DOORS_CHANGE_POLL_INTERVAL": "10s",
+			"DOORS_HEARTBEAT_INTERVAL":   "5s",
+		}, "DOORS_HEARTBEAT_INTERVAL"},
+		{"heartbeat below default poll", map[string]string{"DOORS_HEARTBEAT_INTERVAL": "1s"}, "DOORS_HEARTBEAT_INTERVAL"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := load(doorsEnv(tc.env))
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not name %s", err, tc.want)
+			}
+		})
+	}
+	// the intervals are checked while the mode is off, too
+	if _, err := load(doorsEnv(map[string]string{"DOORS_CHANGE_POLL_INTERVAL": "-1s", "DOORS_REPORT_CHANGES": "false"})); err == nil {
+		t.Error("an invalid interval must be rejected while the mode is off")
+	}
+}

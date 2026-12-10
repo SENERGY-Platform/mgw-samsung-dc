@@ -60,8 +60,25 @@ type Config struct {
 	// matters, so a single interval either polls a door too slowly or the rapid
 	// modes far too often.
 	PollIntervals map[string]time.Duration
-	Debug         bool   // DEBUG (default false)
-	DeviceTypeId  string // DEVICE_TYPE_ID (SENERGY device type id; may be empty)
+	// DoorsReportChanges switches the doors service from the library's
+	// interval polling to change reporting (DOORS_REPORT_CHANGES, default
+	// false): the connector polls the doors itself every DoorsChangePollInterval
+	// and sends an event only when the reading changed, plus one every
+	// DoorsHeartbeatInterval. POLL_INTERVAL_DOORS is ignored while it is on.
+	// Observe is not an option: an appliance without internet access does not
+	// push.
+	DoorsReportChanges bool
+	// DoorsChangePollInterval is how often the doors are read in change
+	// reporting mode (DOORS_CHANGE_POLL_INTERVAL, default 2s). It is the
+	// shortest door opening that is certain to be seen.
+	DoorsChangePollInterval time.Duration
+	// DoorsHeartbeatInterval is the longest time without a doors event in
+	// change reporting mode (DOORS_HEARTBEAT_INTERVAL, default 300s). It is
+	// never shorter than DoorsChangePollInterval. Both intervals are parsed and
+	// checked even while the mode is off, so a typo shows up at the first start.
+	DoorsHeartbeatInterval time.Duration
+	Debug                  bool   // DEBUG (default false)
+	DeviceTypeId           string // DEVICE_TYPE_ID (SENERGY device type id; may be empty)
 	// OcfClientUUID is the UUID the OCF client certificate presents to the
 	// appliance (OCF_CLIENT_UUID). The appliance authorizes the client by this
 	// string in the certificate subject, not by the key, so it must be a UUID
@@ -99,7 +116,11 @@ const (
 	// so this package does not import the DTLS transport just for one number.
 	defaultOcfPort      = 49155
 	defaultPollInterval = time.Minute
-	defaultCertPath     = "/data/client-cert"
+	// defaultDoorsChangePollInterval and defaultDoorsHeartbeatInterval are the
+	// defaults of the doors change reporting mode.
+	defaultDoorsChangePollInterval = 2 * time.Second
+	defaultDoorsHeartbeatInterval  = 300 * time.Second
+	defaultCertPath                = "/data/client-cert"
 	// defaultOcfClientUUID is the Samsung service identity the factory access
 	// control list of the supported refrigerators grants perm=31 on href=*. The
 	// appliance matches the client by this UUID string in the certificate
@@ -118,11 +139,13 @@ func Load() (*Config, error) {
 // exists so tests can supply a fake environment.
 func load(getenv func(string) string) (*Config, error) {
 	cfg := &Config{
-		MgwMqttBroker: defaultMgwMqttBroker,
-		OcfPort:       defaultOcfPort,
-		PollInterval:  defaultPollInterval,
-		CertPath:      defaultCertPath,
-		OcfClientUUID: defaultOcfClientUUID,
+		MgwMqttBroker:           defaultMgwMqttBroker,
+		OcfPort:                 defaultOcfPort,
+		PollInterval:            defaultPollInterval,
+		DoorsChangePollInterval: defaultDoorsChangePollInterval,
+		DoorsHeartbeatInterval:  defaultDoorsHeartbeatInterval,
+		CertPath:                defaultCertPath,
+		OcfClientUUID:           defaultOcfClientUUID,
 	}
 
 	cfg.ConnectorId = getenv("CONNECTOR_ID")
@@ -189,6 +212,24 @@ func load(getenv func(string) string) (*Config, error) {
 		cfg.Debug = b
 	}
 
+	if v := getenv("DOORS_REPORT_CHANGES"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("config: DOORS_REPORT_CHANGES %q is not a valid boolean: %w", v, err)
+		}
+		cfg.DoorsReportChanges = b
+	}
+	if cfg.DoorsChangePollInterval, err = parsePositiveDuration(getenv, "DOORS_CHANGE_POLL_INTERVAL", cfg.DoorsChangePollInterval); err != nil {
+		return nil, err
+	}
+	if cfg.DoorsHeartbeatInterval, err = parsePositiveDuration(getenv, "DOORS_HEARTBEAT_INTERVAL", cfg.DoorsHeartbeatInterval); err != nil {
+		return nil, err
+	}
+	if cfg.DoorsHeartbeatInterval < cfg.DoorsChangePollInterval {
+		return nil, fmt.Errorf("config: DOORS_HEARTBEAT_INTERVAL %s must not be shorter than DOORS_CHANGE_POLL_INTERVAL %s",
+			cfg.DoorsHeartbeatInterval, cfg.DoorsChangePollInterval)
+	}
+
 	cfg.DeviceTypeId = getenv("DEVICE_TYPE_ID")
 
 	if v := getenv("CERT_PATH"); v != "" {
@@ -200,6 +241,23 @@ func load(getenv func(string) string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// parsePositiveDuration reads the duration in the environment variable name, or
+// returns def when it is unset.
+func parsePositiveDuration(getenv func(string) string, name string, def time.Duration) (time.Duration, error) {
+	v := getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s %q is not a valid duration: %w", name, v, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("config: %s must be positive, got %s", name, d)
+	}
+	return d, nil
 }
 
 // pollIntervalVar is the environment variable overriding the poll interval of

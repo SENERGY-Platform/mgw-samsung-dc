@@ -92,6 +92,23 @@ const (
 // it as is.
 type mgwClient interface {
 	SetDevice(device Device) error
+	// MarshalAndSendEvent sends value as the event of one service of one device.
+	// Only the doors change reporting uses it; every other event is sent by the
+	// library from the result of a registered service function.
+	MarshalAndSendEvent(deviceId string, serviceId string, value interface{}) error
+}
+
+// DoorWatch configures the optional change reporting of the doors service.
+// The zero value is off: the library then polls doors on its interval like any
+// other read service.
+//
+// On, the connector polls the doors itself every Poll and sends an event only
+// when the reading changed or Heartbeat has passed since the last event, so a
+// door opened for a few seconds is seen without an event every few seconds.
+type DoorWatch struct {
+	Enabled   bool
+	Poll      time.Duration
+	Heartbeat time.Duration
 }
 
 // Device is the MGW view of one appliance. The id is carried on DeviceInfo
@@ -139,6 +156,7 @@ type Connector struct {
 	// tests shorten both.
 	probeInterval   time.Duration
 	idRetryInterval time.Duration
+	doors           DoorWatch
 
 	mux sync.RWMutex
 	// appliances is every configured appliance in configuration order,
@@ -225,25 +243,66 @@ var setServices = []string{
 // registered without a schedule: it is then reachable as a request but emits no
 // events. The configuration fills an entry for every service, so this is only
 // reachable from a caller that builds the map itself.
-func (c *Connector) Register(client *mgw.Client[Device], intervals map[string]time.Duration) {
+//
+// With doors.Enabled the doors service is registered without a schedule, like
+// a missing interval: it stays reachable as a request, and the appliance's own
+// watch loop sends its events (see appliance.watchDoors). The doors interval in
+// intervals is ignored then, and doors.Poll stands in for it when the offline
+// probe cadence is derived.
+func (c *Connector) Register(client *mgw.Client[Device], intervals map[string]time.Duration, doors DoorWatch) {
+	if doors.Enabled {
+		c.logger.Info("doors change reporting is active, POLL_INTERVAL_DOORS is ignored",
+			"poll", doors.Poll.String(), "heartbeat", doors.Heartbeat.String())
+	}
 	c.mux.Lock()
-	c.probeInterval = probeIntervalFor(intervals)
+	c.probeInterval = probeIntervalFor(probeIntervalsFor(intervals, doors))
+	c.doors = doors
 	c.mux.Unlock()
 
+	schedules := readSchedules(intervals, doors)
 	for _, r := range readServices {
-		// One duration value per service: the library keeps the pointer and
-		// dereferences it on every tick, so the services must not share one.
-		d := intervals[r.localId]
-		var schedule *time.Duration
-		if d > 0 {
-			schedule = &d
-		}
-		client.RegisterService(r.localId, c.read(r.path, r.mapResource), schedule)
+		client.RegisterService(r.localId, c.read(r.path, r.mapResource), schedules[r.localId])
 	}
 
 	for _, svc := range setServices {
 		client.RegisterService(svc, c.write(svc), nil)
 	}
+}
+
+// readSchedules is the library schedule of every read service: nil for a
+// service without a positive interval and for doors under change reporting.
+func readSchedules(intervals map[string]time.Duration, doors DoorWatch) map[string]*time.Duration {
+	schedules := make(map[string]*time.Duration, len(readServices))
+	for _, r := range readServices {
+		if r.localId == samsung.SvcDoors && doors.Enabled {
+			schedules[r.localId] = nil
+			continue
+		}
+		// One duration value per service: the library keeps the pointer and
+		// dereferences it on every tick, so the services must not share one.
+		d := intervals[r.localId]
+		if d > 0 {
+			schedules[r.localId] = &d
+		} else {
+			schedules[r.localId] = nil
+		}
+	}
+	return schedules
+}
+
+// probeIntervalsFor is the set of intervals the probe cadence is derived from:
+// the configured ones, with doors.Poll in place of the doors interval under
+// change reporting, because that is the rate the doors are actually read at.
+func probeIntervalsFor(intervals map[string]time.Duration, doors DoorWatch) map[string]time.Duration {
+	if !doors.Enabled {
+		return intervals
+	}
+	out := make(map[string]time.Duration, len(intervals))
+	for svc, d := range intervals {
+		out[svc] = d
+	}
+	out[samsung.SvcDoors] = doors.Poll
+	return out
 }
 
 // probeIntervalFor derives the offline-probe cadence from the configured read
@@ -281,10 +340,12 @@ func (c *Connector) Start(ctx context.Context, client mgwClient) {
 	c.mux.RLock()
 	appliances := append([]*appliance(nil), c.appliances...)
 	probeInterval, idRetryInterval := c.probeInterval, c.idRetryInterval
+	doors := c.doors
 	c.mux.RUnlock()
 
 	for _, a := range appliances {
 		a.probeInterval = probeInterval
+		a.doors = doors
 		a.idRetryInterval = idRetryInterval
 		go a.run(ctx, client, c.bind)
 	}

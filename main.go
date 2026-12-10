@@ -100,7 +100,11 @@ func main() {
 		return
 	}
 
-	conn.Register(mgwClient, cfg.PollIntervals)
+	conn.Register(mgwClient, cfg.PollIntervals, connector.DoorWatch{
+		Enabled:   cfg.DoorsReportChanges,
+		Poll:      cfg.DoorsChangePollInterval,
+		Heartbeat: cfg.DoorsHeartbeatInterval,
+	})
 
 	// Start returns at once. Each appliance announces itself as soon as it
 	// answers; an unreachable one keeps retrying without holding back the
